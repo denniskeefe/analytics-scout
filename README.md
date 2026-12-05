@@ -1,36 +1,46 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Analytics Scout
 
-## Getting Started
+A public OSINT web app. Enter a domain and it finds the Google tracking identifiers the site uses (Universal Analytics `UA-`, GA4 `G-`, Google tag `GT-`, Tag Manager `GTM-`, Google Ads `AW-`, Floodlight `DC-`, AdSense `ca-pub-`), then looks up other domains that use the same identifiers.
 
-First, run the development server:
+See [GLOSSARY.md](GLOSSARY.md) for the project's vocabulary and [docs/adr](docs/adr) for architectural decisions.
+
+## How a Scan works
+
+1. **Extraction.** The server fetches the homepage over https (falling back to http), following redirects, then up to five internal pages on the same site, preferring paths such as `/about`, `/contact` and `/checkout`. Each Tag Manager Container found is fetched from `googletagmanager.com` so that the Tracking IDs configured inside it are found too. Extraction has a 15-second budget.
+2. **Lookup.** Each Tracking ID is sent to the Lookup Providers:
+   - **HackerTarget** (free) runs on the server for everyone. Results are cached for 24 hours. When the server's daily quota is used up, the visitor's browser queries HackerTarget directly, and those results are not cached.
+   - **DNSlytics, Netlas and Shodan** run only when the visitor supplies their own API key. Keys are stored in the visitor's browser and passed through the server for that request only. Results from them are never cached.
+3. Results stream to the browser as newline-delimited JSON and are grouped by Tracking ID.
+
+## Safety
+
+- **Fetching:** only public domain names are scanned. Every connection is checked at DNS-resolution time, and connections to private, loopback, link-local or other non-public addresses are refused, including after redirects. Only ports 80 and 443 are allowed. Responses are size-limited and time-limited.
+- **Abuse protection:** scans are rate-limited per IP address and protected by Cloudflare Turnstile.
+
+## Development
 
 ```bash
+npm install
+cp .env.example .env.local   # all variables are optional locally
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm test
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Without the Upstash variables, caching is disabled and rate limiting falls back to an in-memory counter that is not shared between serverless instances. Without the Turnstile variables, the challenge is skipped.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Deployment (Vercel)
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+1. Import the repository into Vercel.
+2. Add Upstash Redis from the Vercel Marketplace and connect it to the project. This sets `KV_REST_API_URL` and `KV_REST_API_TOKEN`.
+3. Create a Cloudflare Turnstile widget for your domain and set `NEXT_PUBLIC_TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY`.
+4. Redeploy.
 
-## Learn More
+## Known limitations
 
-To learn more about Next.js, take a look at the following resources:
+- HackerTarget's free tier allows 50 lookups a day per IP address. Each Tracking ID costs one lookup, and sites often have more than ten, so the shared quota runs out quickly. Caching and the browser fallback reduce the impact.
+- Free coverage for GA4 (`G-`) IDs is sparse. An empty result does not mean the ID is unique to the site.
+- Tags that load only after cookie consent or through JavaScript are not found, because pages are not rendered in a browser.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## License
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+MIT
