@@ -95,7 +95,7 @@ export const netlas: LookupProvider = {
   async lookup(trackingId, { key, signal }) {
     const q = encodeURIComponent(`http.body:"${trackingId}"`);
     const url = `https://app.netlas.io/api/responses/?q=${q}&start=0`;
-    return jsonLookup("netlas", trackingId, url, { "X-API-Key": key ?? "" }, signal, (json) => {
+    return jsonLookup("netlas", trackingId, url, { authorization: `Bearer ${key ?? ""}` }, signal, (json) => {
       const items = (json as { items?: { data?: { host?: string; domain?: string[] } }[] }).items ?? [];
       return uniqueHosts(items.flatMap((i) => [i.data?.host, ...(i.data?.domain ?? [])]));
     });
@@ -129,18 +129,25 @@ async function jsonLookup(
     const res = await fetch(url, { headers, signal: withTimeout(signal) });
     if (!res.ok) {
       return result(provider, trackingId, {
-        status: res.status === 401 || res.status === 403 ? "error" : statusFromHttp(res.status),
+        status: statusFromHttp(res.status),
         domains: [],
-        message:
-          res.status === 401 || res.status === 403
-            ? "The API key was rejected"
-            : `HTTP ${res.status}`,
+        message: describeHttpError(res.status, await res.text()),
       });
     }
     return result(provider, trackingId, { status: "ok", domains: pick(await res.json()) });
   } catch (err) {
     return result(provider, trackingId, { status: "error", domains: [], message: errMsg(err) });
   }
+}
+
+export function describeHttpError(status: number, body: string): string {
+  // Netlas reports an unknown key as 400 rather than 401.
+  if (status === 401 || (status === 400 && /invalid authorization/i.test(body))) {
+    return "The API key was rejected";
+  }
+  if (status === 403) return "The API key was rejected, or its plan doesn't include this search";
+  if (status === 402 || status === 429) return "The account's query limit was reached";
+  return `HTTP ${status}`;
 }
 
 function errMsg(err: unknown): string {

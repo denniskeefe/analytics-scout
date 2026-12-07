@@ -3,7 +3,8 @@ import { InvalidDomainError, normalizeTargetDomain, registrableDomain } from "..
 import { pickInternalLinks } from "../src/lib/extract";
 import { parseHackertarget } from "../src/lib/providers/hackertarget-parse";
 import { missingProtections } from "../src/lib/protection";
-import { summarizeScan, buildCsv } from "../src/lib/results";
+import { describeHttpError } from "../src/lib/providers";
+import { summarizeScan, buildCsv, describeLookups } from "../src/lib/results";
 import { isPublicAddress } from "../src/lib/safe-fetch";
 import { findTrackingIds, isTrackingId } from "../src/lib/tracking-ids";
 
@@ -193,5 +194,31 @@ describe("summarizeScan", () => {
 
   it("exports one row per ID and domain", () => {
     expect(buildCsv(extraction, lookups).split("\n")).toHaveLength(6);
+  });
+});
+
+describe("keyed lookup outcomes", () => {
+  const r = (trackingId: string, status: "ok" | "error", domains: string[], message?: string) => ({
+    provider: "shodan" as const,
+    trackingId,
+    status,
+    domains,
+    message,
+  });
+  it("says what was found or why lookups failed", () => {
+    const say = (...lookups: ReturnType<typeof r>[]) => describeLookups(lookups, ["shodan", "netlas"]);
+    expect(say(r("a", "ok", []))).toEqual(["Shodan: no domains found."]);
+    expect(say(r("a", "ok", ["x.org"]), r("b", "error", [], "Timed out"))).toEqual([
+      "Shodan: 1 domain found. 1 of 2 lookups failed: Timed out.",
+    ]);
+    expect(say(r("a", "error", [], "HTTP 500"), r("b", "error", [], "HTTP 500"))).toEqual([
+      "Shodan: every lookup failed. HTTP 500.",
+    ]);
+  });
+  it("recognizes rejected keys", () => {
+    const netlas = '{"detail":"Request had invalid authorization credentials: API key not found"}';
+    expect(describeHttpError(400, netlas)).toBe("The API key was rejected");
+    expect(describeHttpError(400, "bad query")).toBe("HTTP 400");
+    expect(describeHttpError(403, "")).toContain("plan");
   });
 });
