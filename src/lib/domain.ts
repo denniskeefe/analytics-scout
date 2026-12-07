@@ -31,7 +31,7 @@ export function normalizeTargetDomain(input: string): string {
 
 /** Throws unless the hostname is a domain name under a public ICANN suffix. */
 export function assertPublicHostname(hostname: string): void {
-  const info = parse(hostname, { allowPrivateDomains: true });
+  const info = parse(hostname);
   if (info.isIp) {
     throw new InvalidDomainError("IP addresses are not supported; enter a domain.");
   }
@@ -40,7 +40,11 @@ export function assertPublicHostname(hostname: string): void {
   }
 }
 
-/** The registrable domain (eTLD+1), used to decide which links are on the same site. */
-export function registrableDomain(hostname: string): string | null {
-  return parse(hostname).domain ?? null;
+/**
+ * The registrable domain (eTLD+1), used to decide whether two hostnames are the same
+ * site. Shared hosting suffixes count as suffixes, so a.github.io and b.github.io are
+ * different sites. A bare suffix such as github.io is its own site.
+ */
+export function registrableDomain(hostname: string): string {
+  return parse(hostname, { allowPrivateDomains: true }).domain ?? hostname;
 }

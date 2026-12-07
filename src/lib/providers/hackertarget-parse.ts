@@ -19,7 +19,8 @@ export function looksLikeHostname(s: string): boolean {
 
 /**
  * Parses HackerTarget's plain-text response: one "hostname<TAB>label" line per
- * result, or a one-line error message.
+ * result, or a one-line message. Anything unrecognized is an error, so that a broken
+ * response is never reported or cached as "no Related Domains".
  */
 export function parseHackertarget(text: string): {
   status: LookupStatus;
@@ -37,6 +38,9 @@ export function parseHackertarget(text: string): {
   for (const line of trimmed.split(/\r?\n/)) {
     const host = line.split(/[\t,\s]/)[0]?.trim().toLowerCase();
     if (host && looksLikeHostname(host)) domains.add(host);
+  }
+  if (!domains.size && !/^no (results|records) found/i.test(trimmed)) {
+    return { status: "error", domains: [], message: "Unexpected response" };
   }
   return { status: "ok", domains: [...domains].sort() };
 }

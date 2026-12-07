@@ -40,9 +40,10 @@ export default function Terms() {
           opens the same scan link.
         </li>
         <li>
-          API keys you add stay in your browser. They are sent to our server only to run your
-          lookups, and are never logged or stored. Results from your keys are never cached or shown
-          to anyone else.
+          API keys you add are kept in your browser until you close the tab, or until you remove
+          them if you choose to remember them. They are sent to our server only when you ask to
+          check a scan&apos;s IDs with them, and are never logged or stored there. Results from
+          your keys are never cached or shown to anyone else.
         </li>
         <li>
           When our free lookup quota runs out, your browser contacts HackerTarget directly, which

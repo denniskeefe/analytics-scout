@@ -1,3 +1,8 @@
+/** Both keys are needed: the widget uses the site key and the server uses the secret. */
+export function isTurnstileConfigured(): boolean {
+  return !!process.env.TURNSTILE_SECRET_KEY && !!process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
+}
+
 /**
  * Verifies a Cloudflare Turnstile token. When TURNSTILE_SECRET_KEY is not set
  * (local development), verification is skipped.

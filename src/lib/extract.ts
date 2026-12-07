@@ -1,9 +1,12 @@
 import { registrableDomain } from "./domain";
 import { safeFetch, type SafeFetchResult } from "./safe-fetch";
-import { findTrackingIds } from "./tracking-ids";
+import { MAX_TRACKING_IDS, findTrackingIds } from "./tracking-ids";
 import type { Extraction, FoundTrackingId, PageFetch, Sighting } from "./types";
 
 const MAX_EXTRA_PAGES = 5;
+const MAX_CONTAINERS = 5;
+const MAX_LINKS_EXAMINED = 1_000;
+const MAX_URL_LENGTH = 2_048;
 const PRIORITY_PATHS =
   /\/(about|contact|checkout|cart|basket|pricing|plans|signup|sign-up|register|login|shop|store|donate|subscribe)\b/i;
 const SKIP_EXTENSIONS =
@@ -25,11 +28,16 @@ export async function extractTrackingIds(
 ): Promise<Extraction> {
   const signal = AbortSignal.timeout(budgetMs);
   const ids = new Map<string, FoundTrackingId>();
+  const omitted = new Set<string>();
   const pages: PageFetch[] = [];
 
   const record = (text: string, sighting: Sighting, exclude?: string) => {
     for (const { id, kind } of findTrackingIds(text)) {
       if (id === exclude) continue;
+      if (!ids.has(id) && ids.size >= MAX_TRACKING_IDS) {
+        omitted.add(id);
+        continue;
+      }
       const entry = ids.get(id) ?? { id, kind, sightings: [] };
       if (!entry.sightings.some((s) => sameSighting(s, sighting))) entry.sightings.push(sighting);
       ids.set(id, entry);
@@ -65,7 +73,8 @@ export async function extractTrackingIds(
     pages.push(...extra);
   }
 
-  const containers = [...ids.values()].filter((t) => t.kind === "tag-manager").map((t) => t.id);
+  const allContainers = [...ids.values()].filter((t) => t.kind === "tag-manager").map((t) => t.id);
+  const containers = allContainers.slice(0, MAX_CONTAINERS);
   if (containers.length) onStatus?.(`Reading ${containers.length} Tag Manager Container(s)…`);
   await Promise.all(
     containers.map(async (containerId) => {
@@ -85,6 +94,8 @@ export async function extractTrackingIds(
     finalDomain,
     pages,
     trackingIds: [...ids.values()].sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id)),
+    omittedTrackingIds: omitted.size,
+    unreadContainers: allContainers.length - containers.length,
   };
 }
 
@@ -105,16 +116,31 @@ async function fetchHomepage(
   return { page: { url: `https://${domain}/`, status: null, error: lastError } };
 }
 
+/**
+ * The href of each link in a page. The HTML is untrusted, so both patterns are written
+ * to run in linear time: the first consumes whatever it scans, and the second runs only
+ * on a short, bounded string.
+ */
+function* linkTargets(html: string): Generator<string> {
+  let examined = 0;
+  for (const [, attributes] of html.matchAll(/<a\s([^>]{1,4096})/gi)) {
+    if (++examined > MAX_LINKS_EXAMINED) return;
+    const m = /(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attributes);
+    const href = m?.[1] ?? m?.[2] ?? m?.[3];
+    if (href && href.length <= MAX_URL_LENGTH) yield href;
+  }
+}
+
 export function pickInternalLinks(html: string, base: URL): string[] {
   const site = registrableDomain(base.hostname);
   const seen = new Set<string>([normalizeForDedup(base)]);
   const priority: string[] = [];
   const rest: string[] = [];
 
-  for (const m of html.matchAll(/<a\b[^>]*?\bhref\s*=\s*["']([^"'#][^"']*)["']/gi)) {
+  for (const href of linkTargets(html)) {
     let url: URL;
     try {
-      url = new URL(decodeEntities(m[1]), base);
+      url = new URL(decodeEntities(href), base);
     } catch {
       continue;
     }

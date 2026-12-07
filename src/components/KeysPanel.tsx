@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import type { UserKeys } from "@/lib/types";
 
 const STORAGE_KEY = "analytics-scout:keys";
@@ -37,19 +37,32 @@ function subscribe(onChange: () => void) {
   };
 }
 
-function writeKeys(keys: UserKeys | null) {
-  if (keys) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
-  else window.localStorage.removeItem(STORAGE_KEY);
+/**
+ * Keys are kept in sessionStorage, which the browser clears when the tab closes, unless
+ * the user chooses to remember them on this device, which moves them to localStorage.
+ */
+function readRaw(): string {
+  return (
+    window.localStorage.getItem(STORAGE_KEY) ?? window.sessionStorage.getItem(STORAGE_KEY) ?? "{}"
+  );
+}
+
+function isRemembered(): boolean {
+  return window.localStorage.getItem(STORAGE_KEY) !== null;
+}
+
+function writeRaw(raw: string | null, remember: boolean) {
+  window.localStorage.removeItem(STORAGE_KEY);
+  window.sessionStorage.removeItem(STORAGE_KEY);
+  if (raw !== null) {
+    (remember ? window.localStorage : window.sessionStorage).setItem(STORAGE_KEY, raw);
+  }
   window.dispatchEvent(new Event(CHANGE_EVENT));
 }
 
-/** The user's own API keys, kept in localStorage. */
+/** The user's own API keys, kept in this browser. */
 export function useUserKeys(): UserKeys {
-  const raw = useSyncExternalStore(
-    subscribe,
-    () => window.localStorage.getItem(STORAGE_KEY) ?? "{}",
-    () => "{}",
-  );
+  const raw = useSyncExternalStore(subscribe, readRaw, () => "{}");
   return useMemo(() => {
     try {
       return JSON.parse(raw) as UserKeys;
@@ -59,28 +72,34 @@ export function useUserKeys(): UserKeys {
   }, [raw]);
 }
 
-export function KeysPanel() {
+export function KeysPanel({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
   const keys = useUserKeys();
-  const [open, setOpen] = useState(false);
+  const remembered = useSyncExternalStore(subscribe, isRemembered, () => false);
   const count = Object.values(keys).filter(Boolean).length;
 
   const update = (id: keyof UserKeys, value: string) =>
-    writeKeys({ ...keys, [id]: value.trim() || undefined });
+    writeRaw(JSON.stringify({ ...keys, [id]: value.trim() || undefined }), remembered);
 
-  const forget = () => writeKeys(null);
+  const forget = () => writeRaw(null, false);
 
   return (
     <div className="rounded-lg border border-border bg-surface">
       <button
         type="button"
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => onOpenChange(!open)}
         aria-expanded={open}
         className="flex w-full items-center justify-between px-4 py-3 text-left text-sm"
       >
         <span>
           <span className="font-medium">Your own API keys</span>{" "}
           <span className="text-muted">
-            {count ? `· ${count} saved` : "· optional, for better coverage"}
+            {count ? `· ${count} added` : "· optional, for better coverage"}
           </span>
         </span>
         <span className="text-muted">{open ? "Hide" : "Show"}</span>
@@ -88,8 +107,10 @@ export function KeysPanel() {
       {open && (
         <div className="space-y-4 border-t border-border px-4 py-4">
           <p className="text-sm text-muted">
-            Keys stay in this browser and are sent to our server only to run your lookup. They are
-            never logged or stored, and results from them are never cached or shown to anyone else.
+            Keys are kept in this browser until you close the tab, unless you choose to remember
+            them. They are sent to our server only when you check a scan&apos;s IDs with them, are
+            never logged or stored there, and their results are never cached or shown to anyone
+            else.
           </p>
           {FIELDS.map((f) => (
             <label key={f.id} className="block text-sm">
@@ -110,6 +131,14 @@ export function KeysPanel() {
               />
             </label>
           ))}
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={remembered}
+              onChange={(e) => writeRaw(readRaw(), e.target.checked)}
+            />
+            Remember keys on this device
+          </label>
           <button
             type="button"
             onClick={forget}

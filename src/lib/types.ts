@@ -26,6 +26,10 @@ export interface Extraction {
   finalDomain: string | null;
   pages: PageFetch[];
   trackingIds: FoundTrackingId[];
+  /** Distinct Tracking IDs left out because the page had more than the limit. */
+  omittedTrackingIds: number;
+  /** Containers whose contents were not read because there were more than the limit. */
+  unreadContainers: number;
 }
 
 export type LookupStatus = "ok" | "quota" | "error" | "unsupported";

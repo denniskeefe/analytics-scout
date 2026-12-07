@@ -7,14 +7,44 @@ import type {
   CachedScan,
   Extraction,
   LookupResult,
-  ProviderId,
   ScanEvent,
 } from "@/lib/types";
 import { KeysPanel, useUserKeys } from "./KeysPanel";
-import { Results, buildCsv } from "./Results";
+import { PROVIDER_NAMES, buildCsv } from "@/lib/results";
+import { Results } from "./Results";
 import { TURNSTILE_SITE_KEY, Turnstile, type TurnstileHandle } from "./Turnstile";
 
 type Phase = "idle" | "running" | "done";
+
+/** Whether a permalink's cached Scan has been found. */
+type Permalink = "none" | "loading" | "missing" | "failed";
+
+function domainError(raw: string): string {
+  try {
+    normalizeTargetDomain(raw);
+    return "";
+  } catch (err) {
+    return (err as Error).message;
+  }
+}
+
+/** Reads a newline-delimited JSON response, or throws the error the server sent. */
+async function readEvents(res: Response, handle: (event: ScanEvent) => void) {
+  if (!res.ok || !res.body) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `Request failed (HTTP ${res.status}).`);
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += value;
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) if (line.trim()) handle(JSON.parse(line) as ScanEvent);
+  }
+}
 
 const lookupKey = (r: Pick<LookupResult, "provider" | "trackingId">) =>
   `${r.provider}:${r.trackingId}`;
@@ -25,10 +55,15 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
   const [token, setToken] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [status, setStatus] = useState("");
-  const [error, setError] = useState("");
+  const initialError = initialDomain ? domainError(initialDomain) : "";
+  const [error, setError] = useState(initialError);
+  const [permalink, setPermalink] = useState<Permalink>(
+    initialDomain && !initialError ? "loading" : "none",
+  );
+  const [keysOpen, setKeysOpen] = useState(false);
+  const [checkingKeys, setCheckingKeys] = useState(false);
   const [extraction, setExtraction] = useState<Extraction | null>(null);
   const [lookups, setLookups] = useState<Map<string, LookupResult>>(new Map());
-  const [providers, setProviders] = useState<ProviderId[]>(["hackertarget"]);
   const [scannedAt, setScannedAt] = useState<string | null>(null);
   const turnstile = useRef<TurnstileHandle>(null);
   const abort = useRef<AbortController | null>(null);
@@ -46,6 +81,7 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
     async (r: LookupResult) => {
       try {
         const res = await fetch(hackertargetUrl(r.trackingId));
+        if (!res.ok && res.status !== 429) throw new Error(`HTTP ${res.status}`);
         const parsed = parseHackertarget(await res.text());
         putLookup({
           ...r,
@@ -69,14 +105,16 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
     setExtraction(null);
     setLookups(new Map());
     setScannedAt(null);
+    setPermalink("none");
+    setCheckingKeys(false);
   };
 
   const showCached = useCallback(
     (scan: CachedScan) => {
       setExtraction(scan.extraction);
       setLookups(new Map(scan.lookups.map((l) => [lookupKey(l), { ...l, cached: true }])));
-      setProviders(scan.providers);
       setScannedAt(scan.scannedAt);
+      setPermalink("none");
       setPhase("done");
     },
     [],
@@ -84,18 +122,27 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
 
   // Permalinks: show the cached Scan, if there is one, without running a new one.
   useEffect(() => {
-    if (!initialDomain) return;
+    if (!initialDomain || initialError) return;
     let cancelled = false;
     fetch(`/api/scan?domain=${encodeURIComponent(initialDomain)}`)
-      .then((res) => (res.ok ? (res.json() as Promise<CachedScan>) : null))
-      .then((scan) => {
-        if (scan && !cancelled) showCached(scan);
+      .then((res) => {
+        if (res.status === 404) return null;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<CachedScan>;
       })
-      .catch(() => {});
+      .then((scan) => {
+        // A Scan started in the meantime takes precedence over the cached one.
+        if (cancelled || abort.current) return;
+        if (scan) showCached(scan);
+        else setPermalink("missing");
+      })
+      .catch(() => {
+        if (!cancelled && !abort.current) setPermalink("failed");
+      });
     return () => {
       cancelled = true;
     };
-  }, [initialDomain, showCached]);
+  }, [initialDomain, initialError, showCached]);
 
   const runScan = async (raw: string) => {
     let domain: string;
@@ -124,24 +171,10 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
       const res = await fetch("/api/scan", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ domain, turnstileToken: usedToken, keys }),
+        body: JSON.stringify({ domain, turnstileToken: usedToken }),
         signal: controller.signal,
       });
-      if (!res.ok || !res.body) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error ?? `Scan failed (HTTP ${res.status}).`);
-      }
-
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) if (line.trim()) handle(JSON.parse(line) as ScanEvent);
-      }
+      await readEvents(res, handle);
     } catch (err) {
       if ((err as Error).name !== "AbortError") setError((err as Error).message);
     } finally {
@@ -166,13 +199,51 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
           void browserFallback(event.result);
         }
         break;
-      case "done":
-        setProviders(event.providers);
-        break;
       case "error":
         setError(event.message);
         break;
     }
+  };
+
+  const keyedProviders = (["dnslytics", "netlas", "shodan"] as const).filter((id) => keys[id]);
+
+  const checkWithKeys = async () => {
+    if (!extraction) return;
+    if (TURNSTILE_SITE_KEY && !token) {
+      setError("Please complete the verification first.");
+      return;
+    }
+    const controller = new AbortController();
+    abort.current = controller;
+    setError("");
+    setCheckingKeys(true);
+    const usedToken = token;
+    turnstile.current?.reset();
+    try {
+      const res = await fetch("/api/lookup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          trackingIds: extraction.trackingIds.map((t) => t.id),
+          turnstileToken: usedToken,
+          keys,
+        }),
+        signal: controller.signal,
+      });
+      await readEvents(res, handle);
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") setError((err as Error).message);
+    } finally {
+      if (abort.current === controller) {
+        setCheckingKeys(false);
+        setStatus("");
+      }
+    }
+  };
+
+  const openKeys = () => {
+    setKeysOpen(true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const scanAnother = (domain: string) => {
@@ -226,7 +297,7 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
           </button>
         </div>
         <Turnstile ref={turnstile} onToken={setToken} />
-        <KeysPanel />
+        <KeysPanel open={keysOpen} onOpenChange={setKeysOpen} />
       </form>
 
       {error && (
@@ -241,51 +312,87 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
         </p>
       )}
 
+      {permalink === "loading" && (
+        <p className="text-sm text-muted">Checking for a saved result…</p>
+      )}
+      {(permalink === "missing" || permalink === "failed") && (
+        <p className="rounded-lg border border-border bg-surface p-4 text-sm">
+          {permalink === "missing"
+            ? `There is no saved result for ${initialDomain}. Results are kept for 24 hours.`
+            : `The saved result for ${initialDomain} couldn't be loaded.`}{" "}
+          Press Scan to run a new one.
+        </p>
+      )}
+
       {extraction && (
-        <>
-          <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-            <span className="text-muted">
-              {scannedAt ? `Cached result from ${new Date(scannedAt).toLocaleString()}` : ""}
-            </span>
-            {phase === "done" && (
-              <span className="flex gap-4">
-                <button
-                  type="button"
-                  className="text-accent hover:underline"
-                  onClick={() =>
-                    download(
-                      `${extraction.targetDomain}-analytics-scout.csv`,
-                      "text/csv",
-                      buildCsv(extraction, lookupList),
-                    )
-                  }
-                >
-                  Export CSV
-                </button>
-                <button
-                  type="button"
-                  className="text-accent hover:underline"
-                  onClick={() =>
-                    download(
-                      `${extraction.targetDomain}-analytics-scout.json`,
-                      "application/json",
-                      JSON.stringify({ extraction, lookups: lookupList }, null, 2),
-                    )
-                  }
-                >
-                  Export JSON
-                </button>
-              </span>
-            )}
-          </div>
+        <div className="space-y-3">
+          {scannedAt && (
+            <p className="text-sm text-muted">
+              Saved result from {new Date(scannedAt).toLocaleString()}
+            </p>
+          )}
           <Results
             extraction={extraction}
             lookups={lookupList}
-            providersQueried={providers}
-            done={phase === "done"}
+            running={phase === "running"}
             onScan={scanAnother}
+            actions={
+              phase === "done" && (
+                <span className="flex gap-4 text-sm">
+                  <button
+                    type="button"
+                    className="text-accent hover:underline"
+                    onClick={() =>
+                      download(
+                        `${extraction.targetDomain}-analytics-scout.csv`,
+                        "text/csv",
+                        buildCsv(extraction, lookupList),
+                      )
+                    }
+                  >
+                    Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    className="text-accent hover:underline"
+                    onClick={() =>
+                      download(
+                        `${extraction.targetDomain}-analytics-scout.json`,
+                        "application/json",
+                        JSON.stringify({ extraction, lookups: lookupList }, null, 2),
+                      )
+                    }
+                  >
+                    Export JSON
+                  </button>
+                </span>
+              )
+            }
+            keyedLookup={
+              keyedProviders.length ? (
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => void checkWithKeys()}
+                    disabled={checkingKeys}
+                    className="rounded-md bg-accent px-4 py-2 font-medium text-white disabled:opacity-50 dark:text-black"
+                  >
+                    {checkingKeys
+                      ? "Checking…"
+                      : `Check with ${keyedProviders.map((p) => PROVIDER_NAMES[p]).join(", ")}`}
+                  </button>
+                  <span className="text-muted">
+                    Uses up to {extraction.trackingIds.length} queries on each account.
+                  </span>
+                </div>
+              ) : (
+                <button type="button" onClick={openKeys} className="text-accent hover:underline">
+                  Add API keys
+                </button>
+              )
+            }
           />
-        </>
+        </div>
       )}
     </div>
   );

@@ -1,245 +1,259 @@
 "use client";
 
-import { useMemo } from "react";
-import { registrableDomain } from "@/lib/domain";
+import { useMemo, useState, type ReactNode } from "react";
+import { hackertargetSupports } from "@/lib/providers/hackertarget-parse";
+import {
+  PROVIDER_NAMES,
+  summarizeScan,
+  type RelatedDomain,
+  type TrackingIdSummary,
+} from "@/lib/results";
 import { TRACKING_ID_LABELS } from "@/lib/tracking-ids";
-import type { Extraction, FoundTrackingId, LookupResult, ProviderId } from "@/lib/types";
+import type { Extraction, LookupResult } from "@/lib/types";
 
-export const PROVIDER_NAMES: Record<ProviderId, string> = {
-  hackertarget: "HackerTarget",
-  dnslytics: "DNSlytics",
-  netlas: "Netlas",
-  shodan: "Shodan",
-};
+const DOMAINS_SHOWN = 50;
 
-interface RelatedDomain {
-  domain: string;
-  providers: ProviderId[];
-}
-
-interface Grouped {
-  trackingId: FoundTrackingId;
-  results: LookupResult[];
-  related: RelatedDomain[];
-}
-
-function group(extraction: Extraction, lookups: LookupResult[]): Grouped[] {
-  return extraction.trackingIds.map((trackingId) => {
-    const results = lookups.filter((l) => l.trackingId === trackingId.id);
-    const byDomain = new Map<string, Set<ProviderId>>();
-    for (const r of results)
-      for (const d of r.domains) byDomain.set(d, (byDomain.get(d) ?? new Set()).add(r.provider));
-    const related = [...byDomain]
-      .map(([domain, providers]) => ({ domain, providers: [...providers] }))
-      .sort((a, b) => b.providers.length - a.providers.length || a.domain.localeCompare(b.domain));
-    return { trackingId, results, related };
-  });
-}
-
-export function buildCsv(extraction: Extraction, lookups: LookupResult[]): string {
-  const rows = [["tracking_id", "type", "related_domain", "reported_by"]];
-  for (const g of group(extraction, lookups)) {
-    if (!g.related.length) rows.push([g.trackingId.id, TRACKING_ID_LABELS[g.trackingId.kind], "", ""]);
-    for (const r of g.related)
-      rows.push([
-        g.trackingId.id,
-        TRACKING_ID_LABELS[g.trackingId.kind],
-        r.domain,
-        r.providers.map((p) => PROVIDER_NAMES[p]).join("; "),
-      ]);
-  }
-  return rows.map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")).join("\n");
-}
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 export function Results({
   extraction,
   lookups,
-  providersQueried,
-  done,
+  running,
+  actions,
+  keyedLookup,
   onScan,
 }: {
   extraction: Extraction;
   lookups: LookupResult[];
-  providersQueried: ProviderId[];
-  done: boolean;
+  /** True while the Scan itself is still looking up Related Domains. */
+  running: boolean;
+  actions: ReactNode;
+  /** Offers lookups with the user's own API keys. */
+  keyedLookup: ReactNode;
   onScan: (domain: string) => void;
 }) {
-  const groups = useMemo(() => group(extraction, lookups), [extraction, lookups]);
-
-  // Related Domains that share more than one Tracking ID with the Target Domain.
-  const multiId = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const g of groups) for (const r of g.related) counts.set(r.domain, (counts.get(r.domain) ?? 0) + 1);
-    return new Set([...counts].filter(([, n]) => n > 1).map(([d]) => d));
-  }, [groups]);
-
-  const ownSites = new Set(
-    [extraction.targetDomain, extraction.finalDomain]
-      .filter((d): d is string => !!d)
-      .map((d) => registrableDomain(d)),
-  );
-
+  const summary = useMemo(() => summarizeScan(extraction, lookups), [extraction, lookups]);
+  const { related, sameSite, trackingIds, unsupported } = summary;
   const homepage = extraction.pages[0];
-  const redirected =
-    extraction.finalDomain && extraction.finalDomain !== extraction.targetDomain;
+  const loaded = homepage?.status != null;
+
+  if (!loaded) {
+    return (
+      <p role="alert" className="rounded-lg border border-danger/40 p-4 text-sm text-danger">
+        Couldn&apos;t load {extraction.targetDomain}
+        {homepage?.error ? `: ${homepage.error}` : "."}
+      </p>
+    );
+  }
+
+  const unsupportedKinds = [...new Set(unsupported.map((t) => TRACKING_ID_LABELS[t.kind]))];
 
   return (
     <div className="space-y-6">
-      <section className="rounded-lg border border-border bg-surface p-4 text-sm">
-        <div className="flex flex-wrap gap-x-6 gap-y-1">
-          <span>
-            <span className="text-muted">Target Domain </span>
-            <span className="font-mono">{extraction.targetDomain}</span>
-          </span>
-          {redirected && (
-            <span>
-              <span className="text-muted">Redirects to </span>
-              <span className="font-mono">{extraction.finalDomain}</span>
-            </span>
-          )}
-          <span className="text-muted">
-            {extraction.pages.filter((p) => p.status != null).length} of {extraction.pages.length}{" "}
-            page(s) fetched
-          </span>
+      <section className="space-y-3 rounded-lg border border-border bg-surface p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h2 className="text-lg font-semibold">
+            {plural(trackingIds.length, "Tracking ID")} found,{" "}
+            {running ? "looking up Related Domains…" : plural(related.length, "Related Domain")}
+          </h2>
+          {actions}
         </div>
-        {extraction.redirectChain.length > 1 && (
-          <ol className="mt-2 space-y-0.5 font-mono text-xs text-muted">
-            {extraction.redirectChain.map((u, i) => (
-              <li key={i}>
-                {i > 0 && "→ "}
-                {u}
-              </li>
-            ))}
-          </ol>
+        <ScanDetails extraction={extraction} />
+        {trackingIds.length === 0 && (
+          <p className="text-sm text-muted">
+            No Google Tracking IDs were found in the pages fetched. Some sites only load their Tags
+            after cookie consent or through JavaScript this tool doesn&apos;t run.
+          </p>
         )}
-        {homepage?.status == null && (
-          <p className="mt-2 text-danger">
-            Couldn&apos;t load the site{homepage?.error ? `: ${homepage.error}` : "."}
+        {extraction.omittedTrackingIds > 0 && (
+          <p className="text-sm text-warn">
+            This site has an unusually large number of Tracking IDs.{" "}
+            {plural(extraction.omittedTrackingIds, "more ID was", "more IDs were")} left out.
+          </p>
+        )}
+        {extraction.unreadContainers > 0 && (
+          <p className="text-sm text-warn">
+            {plural(extraction.unreadContainers, "Container was", "Containers were")} not read
+            because the site has too many.
           </p>
         )}
       </section>
 
-      {extraction.trackingIds.length === 0 && homepage?.status != null && (
-        <p className="rounded-lg border border-border bg-surface p-4 text-sm text-muted">
-          No Google Tracking IDs were found in the pages fetched. Some sites only load their Tags
-          after cookie consent or through JavaScript this tool doesn&apos;t run.
-        </p>
-      )}
+      {trackingIds.length > 0 && (
+        <>
+          <section className="space-y-3">
+            <h2 className="font-semibold">Related Domains</h2>
+            {related.length > 0 ? (
+              <DomainList domains={related} onScan={onScan} />
+            ) : (
+              <p className="text-sm text-muted">
+                {running
+                  ? "Looking up…"
+                  : "None found. That doesn't mean these IDs are unique to this site, because provider coverage is limited."}
+              </p>
+            )}
+            {sameSite.length > 0 && (
+              <details className="text-sm">
+                <summary className="cursor-pointer text-muted">
+                  {plural(sameSite.length, "hostname")} on the same site
+                </summary>
+                <div className="mt-2">
+                  <DomainList domains={sameSite} />
+                </div>
+              </details>
+            )}
+          </section>
 
-      {groups.map((g) => (
-        <TrackingIdCard
-          key={g.trackingId.id}
-          group={g}
-          done={done}
-          providersQueried={providersQueried}
-          multiId={multiId}
-          ownSites={ownSites}
-          onScan={onScan}
-        />
-      ))}
+          {!running && (
+            <section className="space-y-3 rounded-lg border border-border bg-surface p-4 text-sm">
+              <p>
+                {unsupported.length > 0
+                  ? `The free provider can't check ${unsupported.length} of these ${trackingIds.length} IDs (${unsupportedKinds.join(", ")}). Your own API keys can cover more.`
+                  : "Your own API keys can check these IDs with more providers."}
+              </p>
+              {keyedLookup}
+            </section>
+          )}
+
+          <section className="space-y-3">
+            <h2 className="font-semibold">Tracking IDs</h2>
+            <ul className="divide-y divide-border rounded-lg border border-border bg-surface">
+              {trackingIds.map((t) => (
+                <TrackingIdRow key={t.trackingId.id} summary={t} running={running} />
+              ))}
+            </ul>
+          </section>
+        </>
+      )}
     </div>
   );
 }
 
-function TrackingIdCard({
-  group: { trackingId, results, related },
-  done,
-  providersQueried,
-  multiId,
-  ownSites,
+function ScanDetails({ extraction }: { extraction: Extraction }) {
+  const { targetDomain, finalDomain, pages, redirectChain } = extraction;
+  const fetched = pages.filter((p) => p.status != null).length;
+  return (
+    <details className="text-sm text-muted">
+      <summary className="cursor-pointer break-words">
+        <span className="font-mono">{targetDomain}</span>
+        {finalDomain && finalDomain !== targetDomain && (
+          <>
+            {" "}
+            → <span className="font-mono">{finalDomain}</span>
+          </>
+        )}
+        {" · "}
+        {fetched} of {plural(pages.length, "page")} fetched
+      </summary>
+      <ul className="mt-2 space-y-1 font-mono text-xs break-all">
+        {redirectChain.slice(0, -1).map((url, i) => (
+          <li key={`redirect-${i}`}>{url} (redirected)</li>
+        ))}
+        {pages.map((p, i) => (
+          <li key={`page-${i}`}>
+            {p.url} ({p.status ?? p.error ?? "failed"})
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+function DomainList({
+  domains,
   onScan,
 }: {
-  group: Grouped;
-  done: boolean;
-  providersQueried: ProviderId[];
-  multiId: Set<string>;
-  ownSites: Set<string | null>;
-  onScan: (domain: string) => void;
+  domains: RelatedDomain[];
+  onScan?: (domain: string) => void;
 }) {
-  const asked = results.map((r) => r.provider);
-  const notAsked = providersQueried.filter((p) => !asked.includes(p));
+  const [showAll, setShowAll] = useState(false);
+  const shown = showAll ? domains : domains.slice(0, DOMAINS_SHOWN);
+  return (
+    <>
+      <ul className="divide-y divide-border rounded-lg border border-border bg-surface text-sm">
+        {shown.map((r) => (
+          <li key={r.domain} className="flex items-start justify-between gap-4 px-4 py-3">
+            <div className="min-w-0 space-y-1">
+              <p className="flex flex-wrap items-center gap-2">
+                <span className="font-mono break-all">{r.domain}</span>
+                {r.trackingIds.length > 1 && (
+                  <span className="rounded bg-accent-soft px-1.5 py-0.5 text-xs text-accent">
+                    shares {r.trackingIds.length} IDs
+                  </span>
+                )}
+              </p>
+              <p className="text-xs break-words text-muted">
+                <span className="font-mono">{r.trackingIds.join(", ")}</span> · reported by{" "}
+                {r.providers.map((p) => PROVIDER_NAMES[p]).join(", ")}
+              </p>
+            </div>
+            {onScan && (
+              <button
+                type="button"
+                onClick={() => onScan(r.domain)}
+                aria-label={`Scan ${r.domain}`}
+                className="shrink-0 py-0.5 text-accent hover:underline"
+              >
+                Scan
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {shown.length < domains.length && (
+        <button
+          type="button"
+          onClick={() => setShowAll(true)}
+          className="mt-3 text-sm text-accent hover:underline"
+        >
+          Show all {domains.length}
+        </button>
+      )}
+    </>
+  );
+}
+
+function TrackingIdRow({
+  summary: { trackingId, results, relatedCount },
+  running,
+}: {
+  summary: TrackingIdSummary;
+  running: boolean;
+}) {
   const problems = results.filter((r) => r.status !== "ok");
-  const pending = !done && results.length === 0;
+  const checked = results.some((r) => r.status === "ok");
+
+  let outcome: string;
+  if (relatedCount > 0) outcome = `${relatedCount} related`;
+  else if (checked) outcome = "None found";
+  else if (problems.length) outcome = "Lookup failed";
+  else if (running && hackertargetSupports(trackingId.id)) outcome = "Looking up…";
+  else outcome = "Not checked";
 
   return (
-    <section className="rounded-lg border border-border bg-surface">
-      <header className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border px-4 py-3">
-        <h2 className="font-mono text-base font-semibold">{trackingId.id}</h2>
+    <li className="space-y-1 px-4 py-3 text-sm">
+      <div className="flex flex-wrap items-baseline gap-x-3">
+        <span className="font-mono font-medium">{trackingId.id}</span>
         <span className="text-xs text-muted">{TRACKING_ID_LABELS[trackingId.kind]}</span>
-      </header>
-
-      <div className="space-y-3 px-4 py-3 text-sm">
-        <details>
-          <summary className="cursor-pointer text-muted">
-            Found in {trackingId.sightings.length} place(s)
-          </summary>
-          <ul className="mt-2 space-y-1 text-xs">
-            {trackingId.sightings.map((s, i) => (
-              <li key={i} className="font-mono break-all">
-                {s.via === "container" ? `inside Container ${s.containerId}` : s.url}
-              </li>
-            ))}
-          </ul>
-        </details>
-
-        {problems.map((r) => (
-          <p key={r.provider} className="rounded-md bg-warn-soft px-3 py-2 text-xs text-warn">
-            {PROVIDER_NAMES[r.provider]}: {r.message ?? r.status}
-          </p>
-        ))}
-
-        {pending && <p className="text-muted">Looking up…</p>}
-
-        {related.length > 0 ? (
-          <ul className="divide-y divide-border">
-            {related.map((r) => {
-              const own = ownSites.has(registrableDomain(r.domain));
-              const strong = multiId.has(r.domain);
-              return (
-                <li key={r.domain} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
-                  <span className="font-mono">{r.domain}</span>
-                  {strong && (
-                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-xs text-accent">
-                      shares several IDs
-                    </span>
-                  )}
-                  {own && <span className="text-xs text-muted">same site</span>}
-                  <span className="text-xs text-muted">
-                    {r.providers.map((p) => PROVIDER_NAMES[p]).join(", ")}
-                  </span>
-                  {!own && (
-                    <button
-                      type="button"
-                      onClick={() => onScan(r.domain)}
-                      className="ml-auto text-xs text-accent hover:underline"
-                    >
-                      Scan this domain
-                    </button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          !pending &&
-          (done || results.length > 0) && (
-            <p className="text-muted">
-              {asked.length
-                ? `No Related Domains found by ${asked.map((p) => PROVIDER_NAMES[p]).join(", ")}. `
-                : "No provider checked this type of Tracking ID. "}
-              That doesn&apos;t mean the ID is unique to this site; coverage is limited
-              {trackingId.kind === "ga4" ? ", especially for GA4 IDs" : ""}. Adding your own API
-              keys queries more providers.
-            </p>
-          )
-        )}
-
-        {done && notAsked.length > 0 && related.length > 0 && (
-          <p className="text-xs text-muted">
-            Not checked by {notAsked.map((p) => PROVIDER_NAMES[p]).join(", ")}.
-          </p>
-        )}
+        <span className={`ml-auto text-xs ${relatedCount > 0 ? "text-accent" : "text-muted"}`}>
+          {outcome}
+        </span>
       </div>
-    </section>
+      {problems.map((r) => (
+        <p key={r.provider} className="text-xs text-warn">
+          {PROVIDER_NAMES[r.provider]}: {r.message ?? r.status}
+        </p>
+      ))}
+      <details className="text-xs text-muted">
+        <summary className="cursor-pointer">
+          Found in {plural(trackingId.sightings.length, "place")}
+        </summary>
+        <ul className="mt-1 space-y-1 font-mono break-all">
+          {trackingId.sightings.map((s, i) => (
+            <li key={i}>{s.via === "container" ? `inside Container ${s.containerId}` : s.url}</li>
+          ))}
+        </ul>
+      </details>
+    </li>
   );
 }

@@ -6,16 +6,17 @@ See [GLOSSARY.md](GLOSSARY.md) for the project's vocabulary and [docs/adr](docs/
 
 ## How a Scan works
 
-1. **Extraction.** The server fetches the homepage over https (falling back to http), following redirects, then up to five internal pages on the same site, preferring paths such as `/about`, `/contact` and `/checkout`. Each Tag Manager Container found is fetched from `googletagmanager.com` so that the Tracking IDs configured inside it are found too. Extraction has a 15-second budget.
+1. **Extraction.** The server fetches the homepage over https (falling back to http), following redirects, then up to five internal pages on the same site, preferring paths such as `/about`, `/contact` and `/checkout`. Each Tag Manager Container found is fetched from `googletagmanager.com` so that the Tracking IDs configured inside it are found too. Extraction has a 15-second budget, and reports at most 25 Tracking IDs and reads at most five Containers.
 2. **Lookup.** Each Tracking ID is sent to the Lookup Providers:
    - **HackerTarget** (free) runs on the server for everyone. Results are cached for 24 hours. When the server's daily quota is used up, the visitor's browser queries HackerTarget directly, and those results are not cached.
-   - **DNSlytics, Netlas and Shodan** run only when the visitor supplies their own API key. Keys are stored in the visitor's browser and passed through the server for that request only. Results from them are never cached.
-3. Results stream to the browser as newline-delimited JSON and are grouped by Tracking ID.
+   - **DNSlytics, Netlas and Shodan** run only when the visitor supplies their own API key and asks for the lookup, which is a separate request (`/api/lookup`) made after the Scan. Keys are kept in the visitor's browser for the session, or longer if they choose, and passed through the server for that request only. Results from them are never cached.
+3. Results stream to the browser as newline-delimited JSON and are listed by Related Domain, those sharing the most Tracking IDs first.
 
 ## Safety
 
 - **Fetching:** only public domain names are scanned. Every connection is checked at DNS-resolution time, and connections to private, loopback, link-local or other non-public addresses are refused, including after redirects. Only ports 80 and 443 are allowed. Responses are size-limited and time-limited.
-- **Abuse protection:** scans are rate-limited per IP address and protected by Cloudflare Turnstile.
+- **Abuse protection:** scans are rate-limited per IP address and protected by Cloudflare Turnstile. In production, scans are refused with a 503 until both Turnstile keys and Upstash Redis are configured.
+- **Browser:** a Content Security Policy limits which hosts page scripts can load from and connect to, and the site cannot be framed.
 
 ## Development
 
@@ -26,7 +27,7 @@ npm run dev
 npm test
 ```
 
-Without the Upstash variables, caching is disabled and rate limiting falls back to an in-memory counter that is not shared between serverless instances. Without the Turnstile variables, the challenge is skipped.
+Without the Upstash variables, caching is disabled and rate limiting falls back to an in-memory counter that is not shared between serverless instances. Without the Turnstile variables, the challenge is skipped. Neither fallback applies to Vercel production deployments, which refuse scans instead.
 
 ## Deployment (Vercel)
 
