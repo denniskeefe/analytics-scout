@@ -10,7 +10,7 @@ import type {
   ScanEvent,
 } from "@/lib/types";
 import { KeysPanel, useUserKeys } from "./KeysPanel";
-import { PROVIDER_NAMES, buildCsv } from "@/lib/results";
+import { PROVIDER_NAMES, buildCsv, describeLookups } from "@/lib/results";
 import { Results } from "./Results";
 import { TURNSTILE_SITE_KEY, Turnstile, type TurnstileHandle } from "./Turnstile";
 
@@ -62,10 +62,14 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
   );
   const [keysOpen, setKeysOpen] = useState(false);
   const [checkingKeys, setCheckingKeys] = useState(false);
+  const [keysError, setKeysError] = useState("");
+  const [waitingFor, setWaitingFor] = useState<"scan" | "lookup" | null>(null);
   const [extraction, setExtraction] = useState<Extraction | null>(null);
   const [lookups, setLookups] = useState<Map<string, LookupResult>>(new Map());
   const [scannedAt, setScannedAt] = useState<string | null>(null);
   const turnstile = useRef<TurnstileHandle>(null);
+  const verification = useRef<HTMLDivElement>(null);
+  const pending = useRef<((token: string) => void) | null>(null);
   const abort = useRef<AbortController | null>(null);
 
   const putLookup = useCallback((r: LookupResult) => {
@@ -107,6 +111,33 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
     setScannedAt(null);
     setPermalink("none");
     setCheckingKeys(false);
+    setKeysError("");
+  };
+
+  /**
+   * Runs an action that needs a Turnstile token. Tokens are single-use, so one is often
+   * not ready; the action then waits and starts when the user completes the check.
+   */
+  const withToken = (kind: "scan" | "lookup", action: (token: string | null) => void) => {
+    pending.current = null;
+    setWaitingFor(null);
+    if (!TURNSTILE_SITE_KEY || token) {
+      action(token);
+      return;
+    }
+    pending.current = action;
+    setWaitingFor(kind);
+    verification.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+
+  const handleToken = (next: string | null) => {
+    setToken(next);
+    const action = pending.current;
+    if (!next || !action) return;
+    pending.current = null;
+    setWaitingFor(null);
+    // Deferred because the action resets the widget, which is still in its callback.
+    setTimeout(() => action(next), 0);
   };
 
   const showCached = useCallback(
@@ -144,7 +175,7 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
     };
   }, [initialDomain, initialError, showCached]);
 
-  const runScan = async (raw: string) => {
+  const requestScan = (raw: string) => {
     let domain: string;
     try {
       domain = normalizeTargetDomain(raw);
@@ -152,11 +183,11 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
       setError((err as Error).message);
       return;
     }
-    if (TURNSTILE_SITE_KEY && !token) {
-      setError("Please complete the verification first.");
-      return;
-    }
+    setError("");
+    withToken("scan", (usedToken) => void runScan(domain, usedToken));
+  };
 
+  const runScan = async (domain: string, usedToken: string | null) => {
     reset();
     setInput(domain);
     setPhase("running");
@@ -164,7 +195,6 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
 
     const controller = new AbortController();
     abort.current = controller;
-    const usedToken = token;
     turnstile.current?.reset();
 
     try {
@@ -207,32 +237,29 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
 
   const keyedProviders = (["dnslytics", "netlas", "shodan"] as const).filter((id) => keys[id]);
 
-  const checkWithKeys = async () => {
-    if (!extraction) return;
-    if (TURNSTILE_SITE_KEY && !token) {
-      setError("Please complete the verification first.");
-      return;
-    }
+  const checkWithKeys = async (trackingIds: string[], usedToken: string | null) => {
     const controller = new AbortController();
     abort.current = controller;
-    setError("");
+    setKeysError("");
     setCheckingKeys(true);
-    const usedToken = token;
     turnstile.current?.reset();
     try {
       const res = await fetch("/api/lookup", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          trackingIds: extraction.trackingIds.map((t) => t.id),
+          trackingIds,
           turnstileToken: usedToken,
           keys,
         }),
         signal: controller.signal,
       });
-      await readEvents(res, handle);
+      await readEvents(res, (event) => {
+        if (event.type === "error") setKeysError(event.message);
+        else handle(event);
+      });
     } catch (err) {
-      if ((err as Error).name !== "AbortError") setError((err as Error).message);
+      if ((err as Error).name !== "AbortError") setKeysError((err as Error).message);
     } finally {
       if (abort.current === controller) {
         setCheckingKeys(false);
@@ -249,8 +276,7 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
   const scanAnother = (domain: string) => {
     setInput(domain);
     window.scrollTo({ top: 0, behavior: "smooth" });
-    if (!TURNSTILE_SITE_KEY || token) void runScan(domain);
-    else setError("Complete the verification, then press Scan.");
+    requestScan(domain);
   };
 
   const lookupList = [...lookups.values()];
@@ -269,7 +295,7 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void runScan(input);
+          requestScan(input);
         }}
         className="space-y-4"
       >
@@ -296,7 +322,14 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
             {phase === "running" ? "Scanning…" : "Scan"}
           </button>
         </div>
-        <Turnstile ref={turnstile} onToken={setToken} />
+        <div ref={verification} className="space-y-2">
+          <Turnstile ref={turnstile} onToken={handleToken} />
+          {waitingFor && (
+            <p role="status" className="text-sm text-warn">
+              Complete the check above and your {waitingFor} will start automatically.
+            </p>
+          )}
+        </div>
         <KeysPanel open={keysOpen} onOpenChange={setKeysOpen} />
       </form>
 
@@ -373,7 +406,10 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => void checkWithKeys()}
+                    onClick={() => {
+                      const ids = extraction.trackingIds.map((t) => t.id);
+                      withToken("lookup", (usedToken) => void checkWithKeys(ids, usedToken));
+                    }}
                     disabled={checkingKeys}
                     className="rounded-md bg-accent px-4 py-2 font-medium text-white disabled:opacity-50 dark:text-black"
                   >
@@ -384,6 +420,13 @@ export function ScanApp({ initialDomain = "" }: { initialDomain?: string }) {
                   <span className="text-muted">
                     Uses up to {extraction.trackingIds.length} queries on each account.
                   </span>
+                  <div aria-live="polite" className="w-full space-y-1">
+                    {keysError && <p className="text-danger">{keysError}</p>}
+                    {!checkingKeys &&
+                      describeLookups(lookupList, keyedProviders).map((line) => (
+                        <p key={line}>{line}</p>
+                      ))}
+                  </div>
                 </div>
               ) : (
                 <button type="button" onClick={openKeys} className="text-accent hover:underline">

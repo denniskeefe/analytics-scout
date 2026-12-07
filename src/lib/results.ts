@@ -90,6 +90,25 @@ export function summarizeScan(extraction: Extraction, lookups: LookupResult[]): 
   };
 }
 
+/** One line per provider saying what its lookups found, or why they failed. */
+export function describeLookups(lookups: LookupResult[], providers: ProviderId[]): string[] {
+  return providers.flatMap((provider) => {
+    const results = lookups.filter((l) => l.provider === provider);
+    if (!results.length) return [];
+    const failed = results.filter((r) => r.status !== "ok");
+    const reasons = [...new Set(failed.map((r) => r.message ?? r.status))].join("; ");
+    const domains = new Set(results.flatMap((r) => r.domains)).size;
+    const name = PROVIDER_NAMES[provider];
+    if (failed.length === results.length) return [`${name}: every lookup failed. ${reasons}.`];
+    const found = `${name}: ${domains || "no"} ${domains === 1 ? "domain" : "domains"} found`;
+    return [
+      failed.length
+        ? `${found}. ${failed.length} of ${results.length} lookups failed: ${reasons}.`
+        : `${found}.`,
+    ];
+  });
+}
+
 export function buildCsv(extraction: Extraction, lookups: LookupResult[]): string {
   const { related, sameSite, trackingIds } = summarizeScan(extraction, lookups);
   const domains = [...related, ...sameSite];
