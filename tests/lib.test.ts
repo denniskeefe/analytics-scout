@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { InvalidDomainError, normalizeTargetDomain } from "../src/lib/domain";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { InvalidDomainError, normalizeTargetDomain, registrableDomain } from "../src/lib/domain";
 import { pickInternalLinks } from "../src/lib/extract";
 import { parseHackertarget } from "../src/lib/providers/hackertarget-parse";
+import { missingProtections } from "../src/lib/protection";
+import { summarizeScan, buildCsv } from "../src/lib/results";
 import { isPublicAddress } from "../src/lib/safe-fetch";
-import { findTrackingIds } from "../src/lib/tracking-ids";
+import { findTrackingIds, isTrackingId } from "../src/lib/tracking-ids";
 
 describe("normalizeTargetDomain", () => {
   it("reduces URLs to a lowercase hostname and keeps subdomains", () => {
@@ -75,5 +77,121 @@ describe("pickInternalLinks", () => {
       "https://shop.example.com/cart",
       "https://www.example.com/blog/post",
     ]);
+  });
+});
+
+describe("hosted domains", () => {
+  it.each(["foo.github.io", "shop.myshopify.com", "x.blogspot.com", "app.vercel.app", "github.io"])(
+    "accepts %s",
+    (d) => expect(normalizeTargetDomain(d)).toBe(d),
+  );
+  it("treats different tenants of a shared host as different sites", () => {
+    expect(registrableDomain("a.github.io")).not.toBe(registrableDomain("b.github.io"));
+    expect(registrableDomain("github.io")).not.toBe(registrableDomain("vercel.app"));
+    expect(registrableDomain("www.example.com")).toBe(registrableDomain("example.com"));
+  });
+});
+
+describe("letters-only Container IDs", () => {
+  it.each([
+    `<script src="https://www.googletagmanager.com/gtm.js?id=GTM-ABCDEFG"></script>`,
+    `<iframe src="https://www.googletagmanager.com/ns.html?id=GTM-ABCDEFG"></iframe>`,
+    `(window,document,'script','dataLayer','GTM-ABCDEFG');`,
+    `{"gtmId":"GTM-ABCDEFG"}`,
+  ])("finds the ID in %s", (html) => {
+    expect(findTrackingIds(html)).toEqual([{ id: "GTM-ABCDEFG", kind: "tag-manager" }]);
+  });
+  it("ignores ordinary words", () => {
+    expect(findTrackingIds("Our GTM-STRATEGY for 'GTM-TEAMS'")).toEqual([]);
+  });
+});
+
+describe("isTrackingId", () => {
+  it("accepts whole IDs only", () => {
+    expect(isTrackingId("UA-1234567-2")).toBe(true);
+    expect(isTrackingId("GTM-ABCDEFG")).toBe(true);
+    expect(isTrackingId('UA-1234567-2" OR port:22')).toBe(false);
+    expect(isTrackingId("example.com")).toBe(false);
+  });
+});
+
+describe("hostile pages", () => {
+  const base = new URL("https://example.com/");
+  it.each([
+    ["unclosed tags", "<a "],
+    ["unclosed hrefs", "<a href='"],
+    ["repeated attributes", "<a x href "],
+    ["spaces", "<a href          "],
+  ])("handles 2 MB of %s quickly", (_, unit) => {
+    const html = unit.repeat(2_000_000 / unit.length);
+    const start = performance.now();
+    pickInternalLinks(html, base);
+    findTrackingIds(html);
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+  it("reads unquoted hrefs and ignores data-href", () => {
+    expect(pickInternalLinks(`<a class=x href=/a>A</a><a data-href="/b">B</a>`, base)).toEqual([
+      "https://example.com/a",
+    ]);
+  });
+});
+
+describe("HackerTarget responses", () => {
+  it("separates an empty result from a broken response", () => {
+    expect(parseHackertarget("no results found")).toEqual({ status: "ok", domains: [] });
+    expect(parseHackertarget("<html>502 Bad Gateway</html>").status).toBe("error");
+    expect(parseHackertarget("").status).toBe("error");
+  });
+});
+
+describe("missingProtections", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  it("requires Turnstile and Redis in production only", () => {
+    vi.stubEnv("TURNSTILE_SECRET_KEY", "");
+    vi.stubEnv("VERCEL_ENV", "production");
+    expect(missingProtections()).toEqual(["Turnstile", "Upstash Redis"]);
+    vi.stubEnv("VERCEL_ENV", "preview");
+    expect(missingProtections()).toEqual([]);
+  });
+});
+
+describe("summarizeScan", () => {
+  const extraction = {
+    targetDomain: "example.com",
+    redirectChain: [],
+    finalDomain: "www.example.com",
+    pages: [{ url: "https://www.example.com/", status: 200 }],
+    trackingIds: [
+      { id: "AW-123456789", kind: "google-ads" as const, sightings: [] },
+      { id: "G-ABC123XYZ9", kind: "ga4" as const, sightings: [] },
+      { id: "UA-1234567-2", kind: "universal-analytics" as const, sightings: [] },
+    ],
+    omittedTrackingIds: 0,
+    unreadContainers: 0,
+  };
+  const lookup = (trackingId: string, domains: string[]) => ({
+    provider: "hackertarget" as const,
+    trackingId,
+    status: "ok" as const,
+    domains,
+  });
+  const lookups = [
+    lookup("G-ABC123XYZ9", ["a.org", "both.org", "shop.example.com"]),
+    lookup("UA-1234567-2", ["both.org"]),
+  ];
+
+  it("ranks domains by shared IDs and separates the target's own site", () => {
+    const s = summarizeScan(extraction, lookups);
+    expect(s.related.map((r) => [r.domain, r.trackingIds.length])).toEqual([
+      ["both.org", 2],
+      ["a.org", 1],
+    ]);
+    expect(s.sameSite.map((r) => r.domain)).toEqual(["shop.example.com"]);
+    expect(s.trackingIds.map((t) => t.relatedCount)).toEqual([2, 1, 0]);
+    expect(s.unsupported.map((t) => t.id)).toEqual(["AW-123456789"]);
+  });
+
+  it("exports one row per ID and domain", () => {
+    expect(buildCsv(extraction, lookups).split("\n")).toHaveLength(6);
   });
 });

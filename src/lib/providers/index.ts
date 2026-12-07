@@ -59,6 +59,13 @@ export const hackertarget: LookupProvider = {
           message: "Free daily quota exhausted",
         });
       }
+      if (!res.ok) {
+        return result("hackertarget", trackingId, {
+          status: "error",
+          domains: [],
+          message: `HTTP ${res.status}`,
+        });
+      }
       return result("hackertarget", trackingId, parseHackertarget(await res.text()));
     } catch (err) {
       return result("hackertarget", trackingId, { status: "error", domains: [], message: errMsg(err) });

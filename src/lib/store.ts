@@ -17,6 +17,10 @@ function getRedis(): Redis | null {
 
 const redis = getRedis();
 
+export function isStoreConfigured(): boolean {
+  return redis !== null;
+}
+
 export async function getCachedScan(domain: string): Promise<CachedScan | null> {
   if (!redis) return null;
   return (await redis.get<CachedScan>(`scan:${domain}`)) ?? null;
@@ -39,28 +43,33 @@ export async function setCachedLookup(result: LookupResult): Promise<void> {
 
 const SCANS_PER_HOUR = Number(process.env.SCANS_PER_HOUR ?? 10);
 
-const scanLimiter = redis
+/** Scans and lookups with the user's own keys are counted separately. */
+export type RateLimitKind = "scan" | "lookup";
+
+const limiter = redis
   ? new Ratelimit({
       redis,
       limiter: Ratelimit.slidingWindow(SCANS_PER_HOUR, "1 h"),
-      prefix: "rl:scan",
+      prefix: "rl",
     })
   : null;
 
 const memoryHits = new Map<string, number[]>();
 
-export async function checkScanRateLimit(
+export async function checkRateLimit(
+  kind: RateLimitKind,
   ip: string,
 ): Promise<{ allowed: boolean; resetAt: number }> {
-  if (scanLimiter) {
-    const r = await scanLimiter.limit(ip);
+  const key = `${kind}:${ip}`;
+  if (limiter) {
+    const r = await limiter.limit(key);
     return { allowed: r.success, resetAt: r.reset };
   }
   const now = Date.now();
   const windowStart = now - 60 * 60 * 1000;
-  const hits = (memoryHits.get(ip) ?? []).filter((t) => t > windowStart);
+  const hits = (memoryHits.get(key) ?? []).filter((t) => t > windowStart);
   const allowed = hits.length < SCANS_PER_HOUR;
   if (allowed) hits.push(now);
-  memoryHits.set(ip, hits);
+  memoryHits.set(key, hits);
   return { allowed, resetAt: (hits[0] ?? now) + 60 * 60 * 1000 };
 }

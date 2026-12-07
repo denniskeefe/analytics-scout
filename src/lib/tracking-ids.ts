@@ -32,6 +32,18 @@ const PATTERNS: { kind: TrackingIdKind; re: RegExp; valid?: (id: string) => bool
   { kind: "adsense", re: new RegExp(`${B}ca-pub-\\d{10,20}${E}`, "g") },
 ];
 
+/**
+ * Container IDs made only of letters look like ordinary words, so they are accepted
+ * only where the surrounding code shows that they are Container IDs.
+ */
+const CONTAINER_CONTEXT = new RegExp(
+  `(?:(?:gtm\\.js|ns\\.html)\\?id=|["']dataLayer["']\\s*,\\s*["']|\\b(?:gtm_?id|container_?id)["']?\\s*[:=]\\s*["'])(GTM-[A-Z0-9]{4,10})${E}`,
+  "gi",
+);
+
+/** The most Tracking IDs one Scan reports and looks up. */
+export const MAX_TRACKING_IDS = 25;
+
 function hasDigit(id: string): boolean {
   return /\d/.test(id.slice(id.indexOf("-") + 1));
 }
@@ -50,9 +62,15 @@ export function findTrackingIds(text: string): TrackingIdMatch[] {
       if (!found.has(m[0])) found.set(m[0], kind);
     }
   }
+  for (const [, id] of text.matchAll(CONTAINER_CONTEXT)) {
+    if (id === id.toUpperCase() && !found.has(id)) found.set(id, "tag-manager");
+  }
   return [...found].map(([id, kind]) => ({ id, kind }));
 }
 
-export function kindOf(id: string): TrackingIdKind | null {
-  return findTrackingIds(id).find((m) => m.id === id)?.kind ?? null;
+/** True when the whole string is a well-formed Tracking ID. */
+export function isTrackingId(id: string): boolean {
+  return (
+    /^GTM-[A-Z0-9]{4,10}$/.test(id) || (id.length <= 30 && findTrackingIds(id).some((m) => m.id === id))
+  );
 }
